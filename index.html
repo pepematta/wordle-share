@@ -1,0 +1,963 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Wordle Share</title>
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=DM+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+
+<!-- Firebase SDK -->
+<script src="https://www.gstatic.com/firebasejs/10.7.0/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.7.0/firebase-firestore-compat.js"></script>
+
+<!-- React -->
+<script src="https://unpkg.com/react@18.3.1/umd/react.production.min.js" crossorigin></script>
+<script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js" crossorigin></script>
+<script src="https://unpkg.com/@babel/standalone@7.29.0/babel.min.js" crossorigin></script>
+
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    height: 100%; width: 100%;
+    background: #07070A;
+    display: flex; align-items: center; justify-content: center;
+    overflow: hidden;
+    font-family: 'DM Sans', sans-serif;
+  }
+
+  @keyframes screenIn  { from { transform: translateX(20px); opacity: 0; } to { transform: none; opacity: 1; } }
+  @keyframes slideUp   { from { transform: translateY(14px); opacity: 0; } to { transform: none; opacity: 1; } }
+  @keyframes flipLetter {
+    0%   { transform: rotateX(-90deg) scale(0.8); opacity: 0; }
+    100% { transform: rotateX(0deg)   scale(1);   opacity: 1; }
+  }
+  @keyframes popIn {
+    0%  { transform: scale(0.88); opacity: 0; }
+    65% { transform: scale(1.04); }
+    100%{ transform: scale(1);    opacity: 1; }
+  }
+
+  input[type=text] {
+    background: transparent;
+    border: none; outline: none;
+    font-family: 'Space Grotesk', sans-serif;
+    color: inherit;
+  }
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script>
+// ─── Firebase config ──────────────────────────────────────
+// Fill these in after creating your Firebase project.
+// See README.md for instructions.
+const FIREBASE_CONFIG = {
+  apiKey:            "REPLACE_WITH_YOUR_API_KEY",
+  authDomain:        "REPLACE_WITH_YOUR_AUTH_DOMAIN",
+  projectId:         "REPLACE_WITH_YOUR_PROJECT_ID",
+  storageBucket:     "REPLACE_WITH_YOUR_STORAGE_BUCKET",
+  messagingSenderId: "REPLACE_WITH_YOUR_MESSAGING_SENDER_ID",
+  appId:             "REPLACE_WITH_YOUR_APP_ID"
+};
+
+firebase.initializeApp(FIREBASE_CONFIG);
+const db = firebase.firestore();
+</script>
+
+<script type="text/babel">
+const { useState, useEffect, useRef, useCallback } = React;
+
+// ─── Identity ─────────────────────────────────────────────
+function getOrCreateUserId() {
+  let id = localStorage.getItem('wla_uid');
+  if (!id) {
+    id = crypto.randomUUID();
+    localStorage.setItem('wla_uid', id);
+  }
+  return id;
+}
+
+const USER_ID = getOrCreateUserId();
+
+// ─── Today's Wordle number ────────────────────────────────
+// Wordle #1 launched June 19, 2021.
+function getTodayWordleNum() {
+  const epoch = new Date('2021-06-19T00:00:00Z');
+  const now   = new Date();
+  now.setUTCHours(0, 0, 0, 0);
+  return Math.floor((now - epoch) / 86400000) + 1;
+}
+const TODAY_NUM = getTodayWordleNum();
+
+function wordleNumToDate(num) {
+  const epoch = new Date('2021-06-19T00:00:00Z');
+  const d     = new Date(epoch.getTime() + (num - 1) * 86400000);
+  return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+}
+
+// ─── Firestore helpers ────────────────────────────────────
+const playersRef     = () => db.collection('players');
+const submissionsRef = () => db.collection('submissions');
+
+async function savePlayer(userId, name) {
+  await playersRef().doc(userId).set({ name, createdAt: firebase.firestore.FieldValue.serverTimestamp() }, { merge: true });
+}
+
+async function getTodaySubmission(userId) {
+  const doc = await submissionsRef().doc(`${userId}_${TODAY_NUM}`).get();
+  return doc.exists ? doc.data() : null;
+}
+
+async function saveSubmission(userId, name, data) {
+  const docId = `${userId}_${data.wordleNum}`;
+  await submissionsRef().doc(docId).set({
+    userId, name,
+    wordleNum: data.wordleNum,
+    tries:     data.tries,
+    grid:      data.grid,
+    rating:    data.rating ?? null,
+    word:      data.word   ?? null,
+    submittedAt: firebase.firestore.FieldValue.serverTimestamp(),
+  });
+}
+
+async function saveRating(userId, wordleNum, rating, word) {
+  const docId = `${userId}_${wordleNum}`;
+  await submissionsRef().doc(docId).update({ rating, word: word || null });
+}
+
+function listenTodaySubmissions(callback) {
+  return submissionsRef()
+    .where('wordleNum', '==', TODAY_NUM)
+    .onSnapshot(snap => callback(snap.docs.map(d => d.data())));
+}
+
+async function getAllSubmissionsForUser(userId) {
+  const snap = await submissionsRef().where('userId', '==', userId).orderBy('wordleNum', 'asc').get();
+  return snap.docs.map(d => d.data());
+}
+
+async function getLeaderboardData() {
+  // All submissions — group by userId, calculate stats
+  const snap = await submissionsRef().orderBy('wordleNum', 'asc').get();
+  const byUser = {};
+  snap.docs.forEach(d => {
+    const s = d.data();
+    if (!byUser[s.userId]) byUser[s.userId] = { userId: s.userId, name: s.name, subs: [] };
+    byUser[s.userId].subs.push(s);
+  });
+  return Object.values(byUser).map(u => calcStats(u));
+}
+
+function calcStats({ userId, name, subs }) {
+  // Streak: consecutive wordleNums ending at today
+  const nums = [...new Set(subs.map(s => s.wordleNum))].sort((a, b) => a - b);
+  let streak = 0;
+  let cur = TODAY_NUM;
+  for (let i = nums.length - 1; i >= 0; i--) {
+    if (nums[i] === cur) { streak++; cur--; }
+    else break;
+  }
+
+  // Avg tries (only successful, 1–6)
+  const successes = subs.filter(s => typeof s.tries === 'number');
+  const avg = successes.length
+    ? (successes.reduce((a, b) => a + b.tries, 0) / successes.length).toFixed(1)
+    : null;
+
+  // Today's data
+  const today = subs.find(s => s.wordleNum === TODAY_NUM);
+
+  // Ratings avg
+  const rated = subs.filter(s => s.rating != null);
+  const ratingsAvg = rated.length
+    ? (rated.reduce((a, b) => a + b.rating, 0) / rated.length).toFixed(1)
+    : null;
+
+  return { userId, name, streak, avg, ratingsAvg, today, totalGames: subs.length };
+}
+
+// ─── Clipboard parser ─────────────────────────────────────
+function parseWordleShare(text) {
+  if (!text) return null;
+  const lines = text.trim().split('\n').map(l => l.trim()).filter(Boolean);
+  const headerMatch = lines[0]?.match(/Wordle\s+([\d,]+)\s+([1-6X])\/6/i);
+  if (!headerMatch) return null;
+
+  const wordleNum = parseInt(headerMatch[1].replace(/,/g, ''), 10);
+  const tries = headerMatch[2] === 'X' ? 'X' : parseInt(headerMatch[2], 10);
+
+  const emojiToState = c => c === '🟩' ? 'green' : c === '🟨' ? 'yellow' : 'none';
+  const emojiLines = lines.slice(1).filter(l => /[🟩🟨⬛⬜]/.test(l));
+
+  const grid = emojiLines.map(line =>
+    [...line].filter(c => ['🟩','🟨','⬛','⬜'].includes(c))
+      .slice(0, 5).map(c => ({ s: emojiToState(c) }))
+  );
+  while (grid.length < 6)
+    grid.push([{s:'empty'},{s:'empty'},{s:'empty'},{s:'empty'},{s:'empty'}]);
+
+  return { wordleNum, tries, grid };
+}
+
+// ─── Design tokens ────────────────────────────────────────
+const ACCENT = '#E8C84A';
+const C = {
+  bg:       '#0C0C0E', surface:  '#18181B', surface2: '#242428', surface3: '#38383E',
+  accent:   ACCENT,   accentDim: ACCENT+'22',
+  green:    '#4EAB67', greenDim: '#4EAB6722',
+  red:      '#E05252', redDim:   '#E0525222',
+  text:     '#FAFAF9', text2:    '#8E8E93', text3: '#4A4850',
+  border:   'rgba(255,255,255,0.07)', borderMid: 'rgba(255,255,255,0.12)',
+};
+
+// ─── Shared UI ────────────────────────────────────────────
+function Avatar({ name, size = 36, isYou }) {
+  const initial = (name || '?')[0].toUpperCase();
+  return (
+    <div style={{
+      width: size, height: size, borderRadius: '50%', flexShrink: 0,
+      background: isYou ? C.accentDim : C.surface2,
+      border: `2px solid ${isYou ? ACCENT : C.border}`,
+      display: 'flex', alignItems: 'center', justifyContent: 'center',
+      fontFamily: "'Space Grotesk', sans-serif", fontWeight: 700, fontSize: size * 0.38,
+      color: isYou ? ACCENT : C.text2,
+    }}>{initial}</div>
+  );
+}
+
+function Btn({ children, onClick, disabled, danger }) {
+  return (
+    <div onClick={disabled ? undefined : onClick} style={{
+      height: 54, borderRadius: 14,
+      display: 'flex', alignItems: 'center', justifyContent: 'center',
+      fontFamily: "'Space Grotesk', sans-serif", fontWeight: 700, fontSize: 16,
+      cursor: disabled ? 'default' : 'pointer',
+      background: disabled ? C.surface2 : danger ? C.red : ACCENT,
+      color: disabled ? C.text3 : danger ? '#fff' : '#000',
+      transition: 'all 0.2s ease',
+      boxShadow: disabled ? 'none' : `0 8px 24px ${danger ? C.red : ACCENT}44`,
+    }}>
+      {children}
+    </div>
+  );
+}
+
+function cellStyle(s) {
+  if (s === 'green')  return { bg: '#538D4E', border: 'transparent', color: '#fff' };
+  if (s === 'yellow') return { bg: '#B59F3B', border: 'transparent', color: '#fff' };
+  if (s === 'none')   return { bg: '#27272A', border: 'transparent', color: '#A1A1AA' };
+  return { bg: 'transparent', border: C.borderMid, color: 'transparent' };
+}
+
+function GuessGrid({ tries, grid }) {
+  const rows = grid || Array(6).fill(null).map(() => Array(5).fill({ s: 'empty' }));
+  const activeRows = tries == null ? 0 : tries === 'X' ? 6 : tries;
+  return (
+    <div style={{ display: 'grid', gridTemplateRows: 'repeat(6,1fr)', gap: 5, padding: '0 28px', flex: 1 }}>
+      {rows.map((row, ri) => (
+        <div key={ri} style={{ display: 'grid', gridTemplateColumns: 'repeat(5,1fr)', gap: 5 }}>
+          {row.map((cell, ci) => {
+            const cs = ri < activeRows ? cellStyle(cell.s) : cellStyle('empty');
+            return (
+              <div key={ci} style={{
+                aspectRatio: '1', background: cs.bg, border: `2px solid ${cs.border}`,
+                borderRadius: 7, display: 'flex', alignItems: 'center', justifyContent: 'center',
+                fontFamily: "'Space Grotesk', sans-serif", fontWeight: 700, fontSize: 14,
+                color: cs.color, transition: 'background 0.2s, border-color 0.2s',
+              }} />
+            );
+          })}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+// ─── Setup screen ─────────────────────────────────────────
+function SetupScreen({ onDone }) {
+  const [name, setName] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  const submit = async () => {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    setSaving(true);
+    await savePlayer(USER_ID, trimmed);
+    localStorage.setItem('wla_name', trimmed);
+    onDone(trimmed);
+  };
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', alignItems: 'center', justifyContent: 'center', padding: '0 32px', animation: 'popIn 0.35s ease' }}>
+      <div style={{ fontFamily: "'Space Grotesk', sans-serif", fontSize: 32, fontWeight: 700, color: C.text, marginBottom: 8, textAlign: 'center' }}>
+        Wordle Share
+      </div>
+      <div style={{ fontSize: 15, color: C.text2, textAlign: 'center', marginBottom: 40, lineHeight: 1.5 }}>
+        Compare your daily results with friends. What's your name?
+      </div>
+      <div style={{
+        width: '100%', height: 54, borderRadius: 14,
+        background: C.surface, border: `1.5px solid ${C.borderMid}`,
+        display: 'flex', alignItems: 'center', padding: '0 18px',
+        marginBottom: 14,
+      }}>
+        <input
+          type="text"
+          placeholder="Your name"
+          value={name}
+          onChange={e => setName(e.target.value)}
+          onKeyDown={e => e.key === 'Enter' && submit()}
+          maxLength={20}
+          autoFocus
+          style={{ flex: 1, fontSize: 17, color: C.text, background: 'transparent', border: 'none', outline: 'none', fontFamily: "'Space Grotesk', sans-serif", fontWeight: 600 }}
+        />
+      </div>
+      <Btn onClick={submit} disabled={!name.trim() || saving}>
+        {saving ? 'Joining…' : 'Join the group →'}
+      </Btn>
+    </div>
+  );
+}
+
+// ─── Submit screen ────────────────────────────────────────
+function SubmitScreen({ onDone, userName, existingSub }) {
+  const [tries,   setTries]   = useState(existingSub?.tries ?? null);
+  const [grid,    setGrid]    = useState(existingSub?.grid  ?? null);
+  const [wNum,    setWNum]    = useState(existingSub?.wordleNum ?? null);
+  const [pasteStatus, setPaste] = useState(existingSub ? 'ok' : 'idle');
+  const [saving,  setSaving]  = useState(false);
+  const taRef = useRef(null);
+
+  const alreadyDone = !!existingSub;
+
+  const handleNativePaste = (e) => {
+    e.preventDefault();
+    const parsed = parseWordleShare(e.clipboardData.getData('text'));
+    if (!parsed) { setPaste('err'); setTimeout(() => setPaste('idle'), 2500); return; }
+    setGrid(parsed.grid);
+    setTries(parsed.tries);
+    setWNum(parsed.wordleNum);
+    setPaste('ok');
+    taRef.current?.blur();
+  };
+
+  const submit = async () => {
+    if (!tries) return;
+    setSaving(true);
+    const num = wNum ?? TODAY_NUM;
+    await saveSubmission(USER_ID, userName, { wordleNum: num, tries, grid, rating: null, word: null });
+    onDone({ wordleNum: num, tries, grid });
+  };
+
+  const displayNum = wNum ?? TODAY_NUM;
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', animation: 'screenIn 0.3s ease' }}>
+      <div style={{ padding: '18px 24px 14px', borderBottom: `1px solid ${C.border}` }}>
+        <div style={{ fontSize: 11, fontWeight: 600, color: C.text3, letterSpacing: '0.09em', textTransform: 'uppercase', marginBottom: 5 }}>
+          Wordle #{displayNum} · {wordleNumToDate(displayNum)}
+        </div>
+        <div style={{ fontFamily: "'Space Grotesk', sans-serif", fontSize: 24, fontWeight: 700, color: C.text }}>
+          {alreadyDone ? "Today's result" : "How'd you do?"}
+        </div>
+      </div>
+
+      {!alreadyDone && (
+        <div style={{ padding: '12px 24px 4px' }}>
+          <textarea
+            ref={taRef}
+            onPaste={handleNativePaste}
+            style={{ position: 'absolute', opacity: 0, pointerEvents: 'none', width: 1, height: 1 }}
+            aria-label="Paste Wordle result"
+          />
+          <div
+            onClick={() => taRef.current?.focus()}
+            style={{
+              height: 44, borderRadius: 12, cursor: 'pointer',
+              border: `1.5px dashed ${pasteStatus === 'ok' ? C.green : pasteStatus === 'err' ? C.red : C.borderMid}`,
+              background: pasteStatus === 'ok' ? C.greenDim : pasteStatus === 'err' ? C.redDim : 'transparent',
+              display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8,
+              transition: 'all 0.2s ease',
+            }}
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke={pasteStatus === 'ok' ? C.green : pasteStatus === 'err' ? C.red : C.text3} strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+              <rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+            </svg>
+            <span style={{ fontSize: 13, fontWeight: 600, fontFamily: "'Space Grotesk', sans-serif", color: pasteStatus === 'ok' ? C.green : pasteStatus === 'err' ? C.red : C.text3 }}>
+              {pasteStatus === 'ok' ? 'Result imported ✓' : pasteStatus === 'err' ? 'Not a valid Wordle result' : 'Tap here, then ⌘V to paste'}
+            </span>
+          </div>
+          <div style={{ fontSize: 11, color: C.text3, textAlign: 'center', marginTop: 5 }}>
+            Copy from NYT Wordle's "Share" button
+          </div>
+        </div>
+      )}
+
+      <div style={{ flex: 1, paddingTop: alreadyDone ? 16 : 8, paddingBottom: 8, display: 'flex', flexDirection: 'column' }}>
+        <GuessGrid tries={tries} grid={grid} />
+      </div>
+
+      {!alreadyDone && (
+        <div style={{ padding: '0 24px 14px' }}>
+          <div style={{ fontSize: 11, fontWeight: 600, color: C.text3, letterSpacing: '0.09em', textTransform: 'uppercase', marginBottom: 10 }}>Tries</div>
+          <div style={{ display: 'flex', gap: 6 }}>
+            {[1,2,3,4,5,6,'X'].map(t => {
+              const sel = tries === t;
+              const isX = t === 'X';
+              return (
+                <div key={t} onClick={() => setTries(t)} style={{
+                  flex: 1, height: 46, borderRadius: 11,
+                  display: 'flex', alignItems: 'center', justifyContent: 'center',
+                  fontFamily: "'Space Grotesk', sans-serif", fontWeight: 700, fontSize: 16,
+                  cursor: 'pointer', transition: 'all 0.15s ease',
+                  background: sel ? (isX ? C.red : ACCENT) : C.surface2,
+                  color: sel ? (isX ? '#fff' : '#000') : (isX ? C.red : C.text2),
+                  border: `1px solid ${sel ? 'transparent' : C.border}`,
+                  transform: sel ? 'scale(1.06)' : 'scale(1)',
+                  boxShadow: sel ? `0 4px 16px ${isX ? C.red : ACCENT}44` : 'none',
+                }}>{t}</div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      <div style={{ padding: `0 24px ${alreadyDone ? 0 : 36}px` }}>
+        {alreadyDone ? (
+          <Btn onClick={() => onDone(existingSub)}>Rate the word →</Btn>
+        ) : (
+          <Btn onClick={submit} disabled={!tries || saving}>
+            {saving ? 'Saving…' : tries ? 'Rate the word →' : 'Select your result to continue'}
+          </Btn>
+        )}
+      </div>
+      {alreadyDone && <div style={{ height: 36 }} />}
+    </div>
+  );
+}
+
+// ─── Word reveal ──────────────────────────────────────────
+function WordReveal({ word }) {
+  const [vis, setVis] = useState([]);
+  useEffect(() => {
+    setVis([]);
+    if (!word) return;
+    word.split('').forEach((_, i) => setTimeout(() => setVis(p => [...p, i]), i * 110 + 180));
+  }, [word]);
+  return (
+    <div style={{ display: 'flex', gap: 8, justifyContent: 'center', perspective: 400 }}>
+      {(word || '?????').split('').map((l, i) => {
+        const shown = vis.includes(i);
+        return (
+          <div key={i} style={{
+            width: 50, height: 58, borderRadius: 11,
+            background: shown ? ACCENT : 'transparent',
+            border: `2px solid ${shown ? 'transparent' : C.borderMid}`,
+            display: 'flex', alignItems: 'center', justifyContent: 'center',
+            fontFamily: "'Space Grotesk', sans-serif", fontWeight: 700, fontSize: 24,
+            color: shown ? '#000' : 'transparent',
+            animation: shown ? 'flipLetter 0.3s ease forwards' : 'none',
+            boxShadow: shown ? `0 4px 20px ${ACCENT}55` : 'none',
+          }}>{l}</div>
+        );
+      })}
+    </div>
+  );
+}
+
+// ─── Rate screen ──────────────────────────────────────────
+function RateScreen({ sub, todayAll, userName, onDone }) {
+  const [rating, setRating] = useState(sub?.rating ?? null);
+  const [word,   setWord]   = useState(sub?.word   ?? '');
+  const [showFriends, setShowFriends] = useState(!!sub?.rating);
+  const [saving, setSaving] = useState(false);
+  const wordRef = useRef(null);
+
+  const alreadyRated = !!sub?.rating;
+
+  const handleRate = async (n) => {
+    if (alreadyRated) return;
+    setRating(n);
+    setTimeout(() => setShowFriends(true), 400);
+    if (!saving) {
+      setSaving(true);
+      await saveRating(USER_ID, sub.wordleNum, n, word.toUpperCase().trim() || null);
+      setSaving(false);
+    }
+  };
+
+  const ratedFriends = todayAll.filter(s => s.rating != null && s.userId !== USER_ID);
+  const allRated = [...(sub?.rating ? [{ ...sub, name: userName }] : []), ...ratedFriends];
+  const avg = allRated.length
+    ? (allRated.reduce((a, b) => a + b.rating, 0) / allRated.length).toFixed(1)
+    : null;
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', animation: 'screenIn 0.3s ease' }}>
+      <div style={{ padding: '18px 24px 14px', borderBottom: `1px solid ${C.border}` }}>
+        <div style={{ fontSize: 11, fontWeight: 600, color: C.text3, letterSpacing: '0.09em', textTransform: 'uppercase', marginBottom: 5 }}>
+          Wordle #{sub?.wordleNum ?? TODAY_NUM} · in {sub?.tries === 'X' ? 'none' : sub?.tries}
+        </div>
+        <div style={{ fontFamily: "'Space Grotesk', sans-serif", fontSize: 24, fontWeight: 700, color: C.text }}>
+          Rate the word
+        </div>
+      </div>
+
+      {/* Word reveal / input */}
+      <div style={{ padding: '22px 24px 16px', textAlign: 'center' }}>
+        {word.trim().length === 5
+          ? <WordReveal word={word.toUpperCase().trim()} />
+          : (
+            <div style={{ display: 'flex', gap: 8, justifyContent: 'center' }}>
+              {[0,1,2,3,4].map(i => (
+                <div key={i} style={{
+                  width: 50, height: 58, borderRadius: 11,
+                  border: `2px solid ${C.borderMid}`,
+                  display: 'flex', alignItems: 'center', justifyContent: 'center',
+                  fontFamily: "'Space Grotesk', sans-serif", fontWeight: 700, fontSize: 22, color: C.text2,
+                }}>
+                  {word.toUpperCase()[i] || ''}
+                </div>
+              ))}
+            </div>
+          )
+        }
+        {!alreadyRated && (
+          <div style={{ marginTop: 10, display: 'flex', justifyContent: 'center' }}>
+            <input
+              ref={wordRef}
+              type="text"
+              value={word}
+              onChange={e => setWord(e.target.value.slice(0, 5))}
+              placeholder="Today's word (optional)"
+              maxLength={5}
+              style={{
+                background: C.surface, border: `1px solid ${C.border}`, borderRadius: 8,
+                padding: '6px 12px', fontSize: 13, color: C.text2,
+                fontFamily: "'Space Grotesk', sans-serif", fontWeight: 600,
+                textAlign: 'center', textTransform: 'uppercase', letterSpacing: '0.1em',
+                outline: 'none',
+              }}
+            />
+          </div>
+        )}
+        {alreadyRated && (
+          <div style={{ fontSize: 12, color: C.text3, marginTop: 8, textTransform: 'uppercase', letterSpacing: '0.04em', fontWeight: 500 }}>Today's word</div>
+        )}
+      </div>
+
+      {/* Rating scale */}
+      <div style={{ padding: '0 16px 18px' }}>
+        <div style={{ fontSize: 14, color: C.text2, textAlign: 'center', marginBottom: 12, fontWeight: 500 }}>
+          How tricky was this word?
+        </div>
+        <div style={{ display: 'flex', gap: 5, justifyContent: 'center', padding: '0 4px' }}>
+          {[1,2,3,4,5,6,7,8,9,10].map(n => {
+            const sel = rating === n;
+            const hi  = n >= 8; const lo = n <= 3;
+            const sc  = hi ? C.red : lo ? C.green : ACCENT;
+            return (
+              <div key={n} onClick={() => handleRate(n)} style={{
+                width: 30, height: 38, borderRadius: 9,
+                display: 'flex', alignItems: 'center', justifyContent: 'center',
+                fontFamily: "'Space Grotesk', sans-serif", fontWeight: sel ? 800 : 500, fontSize: sel ? 17 : 14,
+                cursor: alreadyRated ? 'default' : 'pointer', transition: 'all 0.15s ease',
+                background: sel ? sc : C.surface2,
+                color: sel ? (hi || lo ? '#fff' : '#000') : (hi ? C.red : lo ? C.green : C.text2),
+                transform: sel ? 'scale(1.18)' : 'scale(1)',
+                border: `1px solid ${sel ? 'transparent' : C.border}`,
+                boxShadow: sel ? `0 4px 14px ${sc}55` : 'none',
+              }}>{n}</div>
+            );
+          })}
+        </div>
+        <div style={{ display: 'flex', justifyContent: 'space-between', padding: '6px 14px 0', fontSize: 11, color: C.text3, fontWeight: 600 }}>
+          <span>Easy</span><span>Brutal</span>
+        </div>
+      </div>
+
+      {/* Friends ratings */}
+      {showFriends && allRated.length > 0 && (
+        <div style={{ flex: 1, overflow: 'hidden', margin: '0 24px', animation: 'slideUp 0.35s ease' }}>
+          <div style={{ background: C.surface, borderRadius: 18, padding: '14px 18px', border: `1px solid ${C.border}`, height: '100%', overflow: 'auto' }}>
+            <div style={{ fontSize: 11, fontWeight: 600, color: C.text3, letterSpacing: '0.09em', textTransform: 'uppercase', marginBottom: 10 }}>
+              Ratings
+            </div>
+            {allRated.map((f, i) => (
+              <div key={f.userId} style={{
+                display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+                padding: '8px 0', borderBottom: i < allRated.length - 1 ? `1px solid ${C.border}` : 'none',
+              }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                  <Avatar name={f.name} size={28} isYou={f.userId === USER_ID} />
+                  <span style={{ fontSize: 14, fontWeight: 500, color: C.text }}>{f.userId === USER_ID ? 'You' : f.name}</span>
+                </div>
+                <span style={{ fontFamily: "'Space Grotesk', sans-serif", fontSize: 16, fontWeight: 700, color: C.text }}>
+                  {f.rating}<span style={{ fontSize: 11, color: C.text3 }}>/10</span>
+                </span>
+              </div>
+            ))}
+            {avg && (
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingTop: 10, marginTop: 2 }}>
+                <span style={{ fontSize: 13, fontWeight: 700, color: C.text2 }}>Group avg</span>
+                <span style={{ fontFamily: "'Space Grotesk', sans-serif", fontSize: 20, fontWeight: 700, color: ACCENT }}>
+                  {avg}<span style={{ fontSize: 11, color: C.text3 }}>/10</span>
+                </span>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+      {!showFriends && <div style={{ flex: 1 }} />}
+
+      <div style={{ padding: '12px 24px 36px', flexShrink: 0 }}>
+        <Btn onClick={onDone} disabled={!rating}>
+          {rating ? 'See leaderboard →' : 'Tap a number to rate'}
+        </Btn>
+      </div>
+    </div>
+  );
+}
+
+// ─── Leaderboard screen ───────────────────────────────────
+function PodiumCol({ player, rank, barH, barColor, label, isYou, delay }) {
+  const [risen, setRisen] = useState(false);
+  useEffect(() => { const t = setTimeout(() => setRisen(true), delay); return () => clearTimeout(t); }, [delay]);
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', flex: 1, gap: 4 }}>
+      {rank === 1 ? <div style={{ fontSize: 16, color: ACCENT, lineHeight: 1, marginBottom: 2 }}>★</div> : <div style={{ height: 20 }} />}
+      <Avatar name={player.name} size={38} isYou={isYou} />
+      <div style={{ fontSize: 12, fontWeight: isYou ? 700 : 500, color: isYou ? C.text : C.text2, marginBottom: 4, textAlign: 'center' }}>
+        {isYou ? 'You' : player.name}
+      </div>
+      <div style={{
+        width: '100%', height: risen ? barH : 0,
+        background: barColor, borderRadius: '7px 7px 0 0',
+        transition: `height 0.55s cubic-bezier(0.34,1.4,0.64,1) ${delay}ms`,
+        display: 'flex', alignItems: 'flex-start', justifyContent: 'center', paddingTop: 8,
+        fontFamily: "'Space Grotesk', sans-serif", fontWeight: 700, fontSize: 14,
+        color: rank === 1 ? '#000' : C.text, overflow: 'hidden',
+      }}>
+        {risen && label}
+      </div>
+    </div>
+  );
+}
+
+function LeaderboardScreen({ players, todayAll, userId }) {
+  const [tab, setTab] = useState('streak');
+  const sorted = [...players].sort((a, b) => (b.streak - a.streak) || (a.avg - b.avg));
+  const top3 = sorted.slice(0, 3).filter(Boolean);
+  const rest = sorted.slice(3);
+
+  const podiumOrder  = top3.length >= 2 ? [top3[1], top3[0], top3[2]].filter(Boolean) : top3;
+  const podiumRanks  = [2, 1, 3];
+  const barHeights   = [64, 90, 46];
+  const barColors    = ['#8E8E9A', ACCENT, '#C8965A'];
+
+  const getLabel = (p) => {
+    if (!p) return '';
+    if (tab === 'streak')  return p.streak ? `${p.streak}d` : '—';
+    if (tab === 'avg')     return p.avg ? p.avg : '—';
+    return p.today?.rating ? `${p.today.rating}` : '—';
+  };
+
+  const getStat = (p) => {
+    if (tab === 'streak') return { main: p.streak ? `${p.streak}d` : '—', sub: p.streak === 0 ? 'no streak' : '' };
+    if (tab === 'avg')    return { main: p.avg ?? '—', sub: 'avg tries' };
+    return { main: p.today?.rating ? `${p.today.rating}/10` : '—', sub: '' };
+  };
+
+  const todayPills = players.map(p => {
+    const sub = todayAll.find(s => s.userId === p.userId);
+    return { ...p, today: sub };
+  });
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', animation: 'screenIn 0.3s ease' }}>
+      <div style={{ padding: '18px 24px 0', borderBottom: `1px solid ${C.border}` }}>
+        <div style={{ fontFamily: "'Space Grotesk', sans-serif", fontSize: 24, fontWeight: 700, color: C.text, marginBottom: 14 }}>
+          Leaderboard
+        </div>
+        <div style={{ display: 'flex' }}>
+          {[['streak','Streak'],['avg','Avg Tries'],['ratings','Today']].map(([key, label]) => (
+            <div key={key} onClick={() => setTab(key)} style={{
+              flex: 1, textAlign: 'center', padding: '8px 0', fontSize: 12, fontWeight: 600,
+              color: tab === key ? ACCENT : C.text3,
+              borderBottom: `2px solid ${tab === key ? ACCENT : 'transparent'}`,
+              cursor: 'pointer', transition: 'color 0.15s',
+            }}>{label}</div>
+          ))}
+        </div>
+      </div>
+
+      {players.length === 0 ? (
+        <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+          <div style={{ fontSize: 14, color: C.text3, textAlign: 'center' }}>No results yet.<br/>Be the first to submit!</div>
+        </div>
+      ) : (
+        <>
+          <div style={{ padding: '16px 16px 0', display: 'flex', alignItems: 'flex-end', gap: 6, height: 206 }}>
+            {(top3.length >= 2 ? [top3[1], top3[0], top3[2]].filter(Boolean) : top3).map((p, i) => (
+              <PodiumCol
+                key={p.userId} player={p}
+                rank={top3.length >= 2 ? podiumRanks[i] : i + 1}
+                barH={barHeights[i]} barColor={barColors[i]}
+                label={getLabel(p)}
+                isYou={p.userId === userId}
+                delay={[200, 50, 350][i]}
+              />
+            ))}
+          </div>
+
+          {rest.length > 0 && (
+            <div style={{ padding: '8px 24px 0', borderTop: `1px solid ${C.border}` }}>
+              {rest.map((p, i) => {
+                const st = getStat(p);
+                const isYou = p.userId === userId;
+                return (
+                  <div key={p.userId} style={{
+                    display: 'flex', alignItems: 'center', gap: 10, padding: '8px 0',
+                    borderBottom: i < rest.length - 1 ? `1px solid ${C.border}` : 'none',
+                  }}>
+                    <div style={{ fontFamily: "'Space Grotesk', sans-serif", fontSize: 13, fontWeight: 700, color: C.text3, width: 18, textAlign: 'center' }}>{i + 4}</div>
+                    <Avatar name={p.name} size={30} isYou={isYou} />
+                    <div style={{ flex: 1, fontSize: 14, fontWeight: isYou ? 700 : 500, color: C.text }}>{isYou ? 'You' : p.name}</div>
+                    <div style={{ textAlign: 'right' }}>
+                      <div style={{ fontFamily: "'Space Grotesk', sans-serif", fontSize: 14, fontWeight: 700, color: C.text }}>{st.main}</div>
+                      {st.sub && <div style={{ fontSize: 10, color: C.text3 }}>{st.sub}</div>}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </>
+      )}
+
+      <div style={{ flex: 1 }} />
+
+      {/* Today's guesses pills */}
+      <div style={{ margin: '0 24px 16px', padding: '12px 14px', background: C.surface, borderRadius: 16, border: `1px solid ${C.border}`, flexShrink: 0 }}>
+        <div style={{ fontSize: 11, fontWeight: 600, color: C.text3, letterSpacing: '0.09em', textTransform: 'uppercase', marginBottom: 9 }}>
+          Today's guesses
+        </div>
+        {todayPills.length === 0 ? (
+          <div style={{ fontSize: 13, color: C.text3 }}>Nobody has played yet today.</div>
+        ) : (
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            {todayPills.map((p, i) => {
+              const isYou   = p.userId === userId;
+              const pending = !p.today;
+              const tries   = p.today?.tries;
+              return (
+                <div key={i} style={{
+                  padding: '4px 11px', borderRadius: 20,
+                  fontSize: 13, fontWeight: isYou ? 700 : 500,
+                  fontFamily: "'Space Grotesk', sans-serif",
+                  background: isYou ? ACCENT : pending ? 'transparent' : C.surface2,
+                  color: isYou ? '#000' : pending ? C.text3 : C.text,
+                  border: `1.5px solid ${isYou ? 'transparent' : pending ? C.border : C.surface3}`,
+                }}>
+                  {isYou ? 'You' : p.name} — {pending ? '?' : tries === 'X' ? 'X' : tries}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ─── Bottom nav ───────────────────────────────────────────
+function BottomNav({ tab, setTab }) {
+  return (
+    <div style={{ display: 'flex', borderTop: `1px solid ${C.border}`, background: C.surface, paddingBottom: 28, flexShrink: 0 }}>
+      {[['today','Today','◈'],['board','Board','◉']].map(([key, label, icon]) => (
+        <div key={key} onClick={() => setTab(key)} style={{
+          flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center',
+          gap: 3, padding: '10px 0', cursor: 'pointer',
+        }}>
+          <div style={{ fontSize: 20, color: tab === key ? ACCENT : C.text3, transition: 'color 0.15s' }}>{icon}</div>
+          <div style={{ fontSize: 11, fontWeight: 600, letterSpacing: '0.05em', color: tab === key ? ACCENT : C.text3, transition: 'color 0.15s' }}>{label}</div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+// ─── Loading spinner ──────────────────────────────────────
+function Spinner() {
+  return (
+    <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+      <div style={{ width: 32, height: 32, borderRadius: '50%', border: `3px solid ${C.border}`, borderTopColor: ACCENT, animation: 'spin 0.8s linear infinite' }} />
+    </div>
+  );
+}
+
+// ─── Firebase config check ────────────────────────────────
+function isConfigured() {
+  return !Object.values(FIREBASE_CONFIG).some(v => v.startsWith('REPLACE_'));
+}
+
+function ConfigError() {
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', alignItems: 'center', justifyContent: 'center', padding: '0 32px', gap: 16 }}>
+      <div style={{ fontSize: 32 }}>⚙️</div>
+      <div style={{ fontFamily: "'Space Grotesk', sans-serif", fontSize: 18, fontWeight: 700, color: C.text, textAlign: 'center' }}>
+        Firebase not configured
+      </div>
+      <div style={{ fontSize: 13, color: C.text2, textAlign: 'center', lineHeight: 1.6 }}>
+        Open <code style={{ color: ACCENT, fontFamily: 'monospace' }}>index.html</code> and fill in your Firebase config. See <code style={{ color: ACCENT }}>README.md</code> for instructions.
+      </div>
+    </div>
+  );
+}
+
+// ─── App ──────────────────────────────────────────────────
+function App() {
+  const [userName, setUserName] = useState(() => localStorage.getItem('wla_name') || '');
+  const [tab,      setTab]      = useState('today');
+  const [step,     setStep]     = useState('submit'); // 'submit' | 'rate'
+  const [mySub,    setMySub]    = useState(null);     // today's submission for me
+  const [todayAll, setTodayAll] = useState([]);        // all today's submissions
+  const [players,  setPlayers]  = useState([]);        // leaderboard stats
+  const [loading,  setLoading]  = useState(true);
+
+  // Load initial data
+  useEffect(() => {
+    if (!userName || !isConfigured()) { setLoading(false); return; }
+
+    let unsub;
+    const init = async () => {
+      // Today's submission for current user
+      const existing = await getTodaySubmission(USER_ID);
+      if (existing) {
+        setMySub(existing);
+        setStep(existing.rating ? 'done' : 'rate');
+      }
+
+      // Real-time listener for today's submissions
+      unsub = listenTodaySubmissions(async (subs) => {
+        setTodayAll(subs);
+        // Rebuild leaderboard
+        const lb = await getLeaderboardData();
+        setPlayers(lb);
+        setLoading(false);
+      });
+    };
+    init();
+    return () => unsub?.();
+  }, [userName]);
+
+  const handleSetupDone = (name) => {
+    setUserName(name);
+    setLoading(true);
+  };
+
+  const handleSubmitDone = (sub) => {
+    setMySub(sub);
+    setStep('rate');
+  };
+
+  const handleRateDone = () => {
+    setTab('board');
+  };
+
+  if (!isConfigured()) {
+    return (
+      <PhoneShell>
+        <ConfigError />
+      </PhoneShell>
+    );
+  }
+
+  if (!userName) {
+    return (
+      <PhoneShell>
+        <SetupScreen onDone={handleSetupDone} />
+      </PhoneShell>
+    );
+  }
+
+  const renderContent = () => {
+    if (loading) return <Spinner />;
+    if (tab === 'board') {
+      return <LeaderboardScreen players={players} todayAll={todayAll} userId={USER_ID} />;
+    }
+    if (step === 'submit' || step === 'done') {
+      return (
+        <SubmitScreen
+          onDone={handleSubmitDone}
+          userName={userName}
+          existingSub={mySub}
+        />
+      );
+    }
+    return (
+      <RateScreen
+        sub={mySub}
+        todayAll={todayAll}
+        userName={userName}
+        onDone={handleRateDone}
+      />
+    );
+  };
+
+  return (
+    <PhoneShell>
+      <div style={{ flex: 1, overflow: 'hidden', display: 'flex', flexDirection: 'column' }} key={`${tab}-${step}`}>
+        {renderContent()}
+      </div>
+      {userName && <BottomNav tab={tab} setTab={setTab} />}
+    </PhoneShell>
+  );
+}
+
+function PhoneShell({ children }) {
+  return (
+    <div style={{
+      width: 375, height: 812, background: C.bg, borderRadius: 50, overflow: 'hidden',
+      display: 'flex', flexDirection: 'column', fontFamily: "'DM Sans', sans-serif",
+      boxShadow: '0 50px 140px rgba(0,0,0,0.8), 0 0 0 1px rgba(255,255,255,0.07)',
+      position: 'relative',
+    }}>
+      {/* Status bar */}
+      <div style={{ height: 52, flexShrink: 0, display: 'flex', alignItems: 'flex-end', justifyContent: 'space-between', padding: '0 28px 8px', position: 'relative' }}>
+        <div style={{ fontFamily: "'Space Grotesk', sans-serif", fontSize: 14, fontWeight: 700, color: '#FAFAF9' }}>9:41</div>
+        <div style={{ position: 'absolute', top: 8, left: '50%', transform: 'translateX(-50%)', width: 110, height: 30, background: '#000', borderRadius: 15 }} />
+        <div style={{ display: 'flex', gap: 5, alignItems: 'center' }}>
+          <svg width="16" height="12" viewBox="0 0 16 12" fill="none">
+            <rect x="0" y="4" width="3" height="8" rx="1" fill="#8E8E93"/>
+            <rect x="4.5" y="2.5" width="3" height="9.5" rx="1" fill="#8E8E93"/>
+            <rect x="9" y="1" width="3" height="11" rx="1" fill="#FAFAF9"/>
+            <rect x="13.5" y="0" width="2.5" height="12" rx="1" fill="#FAFAF9"/>
+          </svg>
+          <div style={{ fontFamily: "'Space Grotesk', sans-serif", fontSize: 13, fontWeight: 600, color: '#FAFAF9' }}>100%</div>
+        </div>
+      </div>
+      {children}
+    </div>
+  );
+}
+
+const style = document.createElement('style');
+style.textContent = `@keyframes spin { to { transform: rotate(360deg); } }`;
+document.head.appendChild(style);
+
+ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+</script>
+
+<script>
+function scalePhone() {
+  const s = Math.min(window.innerWidth / 410, window.innerHeight / 870, 1);
+  document.getElementById('root').style.cssText = `transform:scale(${s});transform-origin:center center;`;
+}
+window.addEventListener('resize', scalePhone);
+scalePhone();
+</script>
+</body>
+</html>
